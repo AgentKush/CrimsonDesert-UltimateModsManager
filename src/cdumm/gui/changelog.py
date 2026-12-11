@@ -21,6 +21,24 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.25",
+        "date": "2026-12-10",
+        "notes": [
+            "<b>Linux (Proton): the runtime plugin works, with one Steam setting.</b> Proton loads its own winmm.dll and ignores the ASI loader CDUMM puts in bin64, so the game started without your mods. In Steam, set Crimson Desert's Launch Options to <code>WINEDLLOVERRIDES=\"winmm=n,b\" %command%</code>. After Apply under Wine, CDUMM now shows this line until the plugin has loaded once. Polantaris confirmed it on game 2.06.1: all 2,552 files checked and served, the first full in-game report of the plugin. Reported by <b>Polantaris</b> (#540).",
+            "<b>Linux (Wine): CDUMM stays visible after Launch.</b> Inside a Proton prefix the Steam link may never reach your Linux Steam, and CDUMM hid itself anyway, leaving a process you had to force close. Under Wine it now stays on screen. If the game doesn't start, launch it from Steam. Reported by <b>Polantaris</b> (#540).",
+        ],
+    },
+    {
+        "version": "3.17.24",
+        "date": "2026-12-05",
+        "notes": [
+            "<b>Game 2.04+: install mods through the CDUMM runtime plugin (Windows, experimental).</b> A new switch in Settings > Game, off by default. With it on, Apply stages your mods next to the game and a small plugin serves them while the game runs, so no game archive or index file is ever changed. Revert removes them. The plugin only runs on game builds it knows, and Apply tells you if your build isn't one of them. It has had little testing in game so far, so please report what happens on #458. By AgentKush.",
+            "<b>Game 2.06.1: value mods for all 135 tables.</b> On the runtime plugin route, Format 3 mods can change values in every 2.06.1 table, and the DLC copies of a table get the same change. By AgentKush.",
+            "<b>Texture mods get the right sizes in the texture index.</b> Single-mip UI icons, cubemaps, grayscale masks and uncompressed formats were recorded with wrong sizes, and textures that share a name hash could knock each other out. Texture paths inside a numbered folder (like 0012/ui/...) now land on the game's own path. By AgentKush, grayscale fix by Faisal.",
+            "<b>macOS:</b> the plugin isn't in the Mac build yet. It will be once it has been tested on a Mac release build.",
+        ],
+    },
+    {
         "version": "3.17.23",
         "date": "2026-12-05",
         "notes": [
