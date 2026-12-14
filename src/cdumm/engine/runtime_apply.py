@@ -125,9 +125,9 @@ INPLACE_JOURNAL_CONFLICT_MESSAGE = (
 MACOS_RUNTIME_UNAVAILABLE_MESSAGE = (
     "This CDUMM build doesn't include the macOS runtime plugin "
     "(libCdummRuntime.dylib), so it can't install mods on game 2.04+ on "
-    "macOS, and nothing was changed. The plugin hasn't been run on an Apple "
-    "Silicon Mac yet, so release builds leave it out until that test "
-    "passes; tester builds made with CDUMM_MACOS_RUNTIME=1 include it."
+    "macOS, and nothing was changed. Release builds leave the plugin out "
+    "for now; builds made with CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh "
+    "include it."
 )
 
 SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE = (
@@ -1488,6 +1488,13 @@ PLUGIN_BUILDS: tuple[PluginBuild, ...] = (
         paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
     ),
     PluginBuild(
+        name="2.07.01",
+        exe_size=318_307_736,
+        pe_timestamp=0x6B1B_65C1,
+        size_of_image=0x1349_D000,
+        paver_hex="0200070001000100000006000000646c635f30310e0000007bf95ca3",
+    ),
+    PluginBuild(
         name="2.06.1-macos",
         exe_size=164_892_656,
         macho_uuid_hex="3c7e95b5f3763810a9037641da5502c0",
@@ -1498,6 +1505,12 @@ PLUGIN_BUILDS: tuple[PluginBuild, ...] = (
         exe_size=165_851_184,
         macho_uuid_hex="c30c1fc97534384d90ebc0b08cd91f9a",
         paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
+    ),
+    PluginBuild(
+        name="2.07.01-macos",
+        exe_size=165_851_184,
+        macho_uuid_hex="e0ea7b688e93368da36e2e9fba16b367",
+        paver_hex="0200070001000100000006000000646c635f30310e0000007bf95ca3",
     ),
 )
 
@@ -3089,10 +3102,11 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
 def macos_runtime_bundled() -> bool:
     """True when this CDUMM build carries ``libCdummRuntime.dylib``.
 
-    Release builds leave it out until the macOS plugin has run on an Apple
-    Silicon Mac (``scripts/build-macos.sh`` builds it only with
-    ``CDUMM_MACOS_RUNTIME=1``); without it the runtime route is hidden and
-    refused on macOS."""
+    Release builds leave it out unless the repository variable
+    ``CDUMM_MACOS_RUNTIME`` is 1 (``scripts/build-macos.sh`` builds it only
+    with ``CDUMM_MACOS_RUNTIME=1``; it has run on Apple Silicon from
+    tester builds); without it the runtime route is hidden and refused on
+    macOS."""
     return _find_bundled_runtime_plugin(macos=True) is not None
 
 
@@ -3185,7 +3199,8 @@ def ensure_runtime_binaries(
                 actions["plugin"] = "installed"
         else:
             # No bundled dylib: this CDUMM build leaves the macOS runtime
-            # plugin out (release builds until a Mac run passes), so the
+            # plugin out (release builds, unless CDUMM_MACOS_RUNTIME is
+            # switched on for them), so the
             # route is refused even when an older dylib is still installed.
             raise RuntimeApplyRefused(MACOS_RUNTIME_UNAVAILABLE_MESSAGE)
         return _note_plugin_identity(actions, dst_plugin)
