@@ -3835,6 +3835,16 @@ class ApplyWorker(QObject):
                              f"Activity log for full list).")
                 self.warning.emit(_msg)
 
+            # A file whose name the game has in several folders is left out
+            # when the mod doesn't say which one it means; the rest installs.
+            from cdumm.archive.same_name import settle_overlay_entries
+            self._overlay_entries, _same_msgs = settle_overlay_entries(
+                self._game_dir, self._overlay_entries)
+            for _m in _same_msgs:
+                logger.warning("%s", _m)
+                self._soft_warnings.append(_m)
+                self.warning.emit(_m)
+
             # Merge overlay entries that target the same (pamt_dir, entry_path).
             # Without this, two JSON mods patching iteminfo.pabgb produce two
             # separate overlay entries and only one wins in PAMT — the other
@@ -5309,6 +5319,15 @@ class ApplyWorker(QObject):
             return False
         return True
 
+    @staticmethod
+    def _same_name_entry(pamt_path: Path, entry_path: str):
+        """The entry whose whole path is ``entry_path`` when several files
+        of the archive have its name, else None."""
+        from cdumm.archive.same_name import same_name_entries
+        return next(
+            (e for e in same_name_entries(pamt_path, entry_path)
+             if e.path.lower() == entry_path.lower()), None)
+
     def _extract_sibling_entry(self, pamt_dir: str, entry_path: str) -> bytes | None:
         """Extract a sibling entry (e.g., .pabgh) from the same PAZ
         directory.
@@ -5352,7 +5371,10 @@ class ApplyWorker(QObject):
                 # re-parse the PAMT once per sibling-header lookup
                 # (#61 fix only covered the other call site).
                 self._pamt_entries_cache[cache_key] = entries
+            same = self._same_name_entry(pamt_path, entry_path)
             try:
+                if same is not None and self._usable(base, same):
+                    return _extract_from_paz(same)
                 # Alias-aware: a caller-derived "iteminfo.pabgh" must
                 # also match the post-update
                 # "gamedata/iteminfo.staticinfoheader" (table_ext).
@@ -5609,7 +5631,10 @@ class ApplyWorker(QObject):
                         "Vanilla PAMT parse failed for %s: %s", pamt_path, e)
                     continue
                 self._pamt_entries_cache[cache_key] = entries
+            same = self._same_name_entry(pamt_path, entry_path)
             try:
+                if same is not None and self._usable(base, same):
+                    return _extract_from_paz(same)
                 # Prefer exact path match. Matching runs over the
                 # entry's alias set so a mod-declared
                 # "gamedata/iteminfo.pabgb" still resolves against the

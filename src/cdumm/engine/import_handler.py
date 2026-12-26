@@ -1068,6 +1068,7 @@ def _register_xml_patches(
         dest_name = f"{mod_id}_{kind}_{tag}_{f.name}"
         dest = deltas_dir / dest_name
         try:
+            deltas_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, dest)
         except Exception as e:
             logger.error("xml_patch: copy failed (%s → %s): %s", f, dest, e)
@@ -1227,6 +1228,7 @@ def _detect_raw_file_replacements_via_pamt(
     (``MyMod/character/...``) still get a hit. The first suffix
     that resolves wins.
     """
+    from cdumm.archive.same_name import same_name_entries
     from cdumm.engine.json_patch_handler import _find_pamt_entry
 
     matches: list[tuple] = []
@@ -1241,10 +1243,21 @@ def _detect_raw_file_replacements_via_pamt(
         # shortest (just the filename). PAMT entries are full inner
         # paths so a longer match is more specific and gets first
         # crack.
+        unsettled = None
         for i in range(len(rel_parts)):
             candidate = "/".join(rel_parts[i:])
             try:
                 entry = _find_pamt_entry(candidate, game_dir)
+                if entry is not None and not entry.full_path and (
+                        same_name_entries(
+                            Path(entry.paz_file).parent / "0.pamt",
+                            entry.path)):
+                    # Several files have this name and this much of the path
+                    # doesn't say which; a shorter one may, without the
+                    # mod's own folders. If none does, Apply leaves the file
+                    # out by name.
+                    unsettled = unsettled or (candidate, f, entry)
+                    entry = None
                 if entry is not None and candidate.lower().endswith(".paloc"):
                     entry = _string_table_entry(candidate, game_dir) or entry
             except Exception:  # noqa: BLE001 — defensive, lookup
@@ -1253,6 +1266,9 @@ def _detect_raw_file_replacements_via_pamt(
             if entry is not None:
                 matches.append((candidate, f, entry))
                 break
+        else:
+            if unsettled is not None:
+                matches.append(unsettled)
     return matches
 
 
@@ -1420,6 +1436,7 @@ def _persist_raw_match_deltas(
         metadata = {
             "pamt_dir": pamt_dir,
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "paz_index": entry.paz_index,
             "compression_type": entry.compression_type,
             "flags": entry.flags,
@@ -1712,6 +1729,7 @@ def _import_og_xml_as_mod(
             metadata = {
                 "pamt_dir": pamt_dir,
                 "entry_path": entry.path,
+                "full_path": entry.full_path,
                 "paz_index": getattr(entry, "paz_index", 0),
                 "compression_type": getattr(entry, "compression_type", 0),
                 "flags": getattr(entry, "flags", 0),
@@ -1908,7 +1926,10 @@ def _try_paz_entry_import(
 
     Returns True if successful, False to fall back to byte-level deltas.
     """
+    from collections import Counter
+
     from cdumm.archive.paz_crypto import lz4_decompress
+    from cdumm.archive.same_name import whole_path
     from cdumm.engine.delta_engine import save_entry_delta
     from cdumm.engine.json_patch_handler import _extract_from_paz
     import sys as _sys
@@ -1980,8 +2001,26 @@ def _try_paz_entry_import(
     _entr_timings["parse_pamts"] = time.perf_counter() - _t
 
     # Filter to entries in this specific PAZ file
-    van_by_path = {e.path: e for e in van_entries if e.paz_index == paz_index}
-    mod_by_path = {e.path: e for e in mod_entries if e.paz_index == paz_index}
+    # Files that share a name have one short path, so they go by their whole
+    # path: each index says itself which file a record is.
+    shared = {p for p, n in Counter(e.path for e in van_entries).items()
+              if n > 1}
+
+    def _by_path(entries, pamt: Path) -> dict:
+        out = {}
+        for e in entries:
+            if e.paz_index != paz_index:
+                continue
+            whole = whole_path(pamt, e) if e.path in shared else None
+            if whole:
+                e = e._replace(path=whole)
+                whole_paths.add(whole)
+            out[e.path] = e
+        return out
+
+    whole_paths: set[str] = set()
+    van_by_path = _by_path(van_entries, vanilla_pamt)
+    mod_by_path = _by_path(mod_entries, mod_pamt)
 
     if not van_by_path or not mod_by_path:
         logger.debug("No entries for PAZ index %d in %s", paz_index, rel_path)
@@ -2162,6 +2201,8 @@ def _try_paz_entry_import(
             metadata = {
                 "pamt_dir": dir_name,
                 "entry_path": van_entry.path,
+                "full_path": (van_entry.path if van_entry.path in whole_paths
+                              else None),
                 "paz_index": van_entry.paz_index,
                 "compression_type": van_entry.compression_type,
                 "flags": van_entry.flags,
@@ -2295,12 +2336,21 @@ def _holds_loose_files(numbered: Path) -> bool:
         for f in numbered.rglob("*"))
 
 
+def _note_same_name(manifest: dict, result: ModImportResult) -> None:
+    """Name the loose files convert_to_paz_mod left out because several
+    game files have their name and the mod doesn't say which one it means."""
+    for note in manifest.pop("_same_name", ()):
+        logger.warning("%s", note)
+        result.info = f"{result.info}\n{note}" if result.info else note
+
+
 def _note_left_out_archives(lfm: dict, result: ModImportResult) -> None:
     """Say which archive files a loose-file import left out: the numbered
     folders of such a mod are read as loose files, and an archive or index
     in one isn't a game file (convert_to_paz_mod skips it)."""
     if result.error:
         return
+    _note_same_name(lfm, result)
     root = Path(lfm["_base_dir"]) / lfm.get("files_dir", "files")
     left = sorted(
         f.relative_to(root).as_posix()
@@ -5222,6 +5272,7 @@ def _import_remaining_loose_files(
 
         cb_output = work_dir / "_cb_output"
         converted = convert_to_paz_mod(manifest, game_dir, cb_output, config=_cfg_for(db))
+        _note_same_name(manifest, result)
         if converted is None:
             logger.warning("CB handler could not resolve loose files for %s", result.name)
             return loose_files

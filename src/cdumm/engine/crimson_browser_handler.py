@@ -20,12 +20,15 @@ import re
 import shutil
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import struct
 
 from cdumm.archive.paz_parse import parse_pamt, PazEntry
+from cdumm.archive.same_name import (
+    left_out_at_import, places_text, same_name_entries, settle_path,
+)
 from cdumm.archive.paz_repack import repack_entry_bytes, _save_timestamps
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.game_source import backup_file
@@ -463,6 +466,8 @@ def convert_to_paz_mod(
             inner_path = "/".join(rel.parts)
             unresolved.append((inner_path, f))
 
+    unresolved += _into_game_folders(files_by_dir, game_dir)
+
     # Resolve unresolved files by searching PAMTs for matching filenames.
     # Anything still unresolved after basename-lookup that's a .dds file is
     # a NEW texture the mod is introducing — we'll build a texture overlay
@@ -619,10 +624,11 @@ def convert_to_paz_mod(
         pamt_updates: list[tuple[PazEntry, int]] = []  # (entry, new_comp_size)
 
         for inner_path, source_file in file_list:
-            # Find matching PAMT entry
-            entry = entry_map.get(inner_path.lower())
+            # Find matching PAMT entry. The whole path comes first: a short
+            # one can stand for several files of the same name.
+            entry = whole = full_map.get(inner_path.lower())
             if entry is None:
-                entry = full_map.get(inner_path.lower())
+                entry = entry_map.get(inner_path.lower())
             folder_known = (
                 "/" in inner_path
                 and inner_path.rsplit("/", 1)[0].lower() in vanilla_folders)
@@ -644,6 +650,25 @@ def convert_to_paz_mod(
                 # Fallback: match by filename only (PAMT flattens directory structure)
                 bname = inner_path.rsplit("/", 1)[-1].lower()
                 entry = basename_map.get(bname)
+
+            if (whole is None and (entry is not None or not folder_known)
+                    and len(entries_by_basename.get(
+                        inner_path.rsplit("/", 1)[-1].lower(), ())) > 1):
+                # Found by less than its whole path, or by nothing: when
+                # several files have the name, only the folders the mod
+                # gives can tell which one it means.
+                same = same_name_entries(pamt_path, inner_path)
+                named = same and settle_path(
+                    inner_path, [e.path for e in same])
+                if named:
+                    entry = full_map.get(named.lower())
+                elif same and (entry is not None or "/" not in inner_path):
+                    note = left_out_at_import(
+                        f"{dir_name}/{inner_path}",
+                        places_text(dir_name, same))
+                    logger.warning("CB mod: %s", note)
+                    manifest.setdefault("_same_name", []).append(note)
+                    continue
 
             if entry is None:
                 # A .dds with no PAMT entry is a NEW texture, not a
@@ -982,6 +1007,49 @@ def _vanilla_ext_convention(
     }
 
 
+def _into_game_folders(
+    files_by_dir: dict[str, list[tuple[str, Path]]], game_dir: Path
+) -> list[tuple[str, Path]]:
+    """Move files a mod ships in a numbered folder the game doesn't have
+    (``files/0036/...``, a folder of its own for new files) to the game
+    folder that has the file, else the one that has its folder, else the
+    nearest folder above it: the game finds a file by its path, and the
+    numbered folder only says how files of its kind are stored. Changes
+    ``files_by_dir`` and returns the files no game folder fits."""
+    own = {d: files_by_dir.pop(d) for d in list(files_by_dir)
+           if not (game_dir / f"{int(d):04d}" / "0.pamt").is_file()}
+    if not own:
+        return []
+    waiting = {(p, src): [p.lower(), *(
+        a.as_posix() for a in PurePosixPath(p.lower()).parents if a.name)]
+        for files in own.values() for p, src in files}
+    best: dict[tuple[str, Path], tuple[int, str]] = {}
+    for d in sorted(game_dir.iterdir()):
+        if not (re.fullmatch(r"\d{4}", d.name)
+                and _is_game_folder(d.name, game_dir)):
+            continue
+        known: set[str] = set()
+        for path in _pamt_full_paths(d / "0.pamt") or ():
+            path = path.lower()
+            while path and path not in known:
+                known.add(path)
+                path = path.rpartition("/")[0]
+        for key, names in waiting.items():
+            at = next((i for i, n in enumerate(names) if n in known), None)
+            if at is not None and (key not in best or at < best[key][0]):
+                best[key] = (at, d.name)
+    left = []
+    for key in waiting:
+        if key in best:
+            files_by_dir.setdefault(best[key][1], []).append(key)
+        else:
+            left.append(key)
+    logger.info("CB mod: %d file(s) of the mod's own folder(s) %s go with "
+                "the game's %s", len(best), sorted(own),
+                sorted({d for _at, d in best.values()}))
+    return left
+
+
 def _resolve_files_to_directories(
     files: list[tuple[str, Path]], game_dir: Path
 ) -> tuple[dict[str, list[tuple[str, Path]]], list[tuple[str, Path]]]:
@@ -1012,8 +1080,8 @@ def _resolve_files_to_directories(
         by_basename.setdefault(bname, []).append((inner_path, source))
 
     # Collect ALL matches across all directories, keyed by basename
-    # {basename: [(dir_name, inner_path, source_file), ...]}
-    all_matches: dict[str, list[tuple[str, str, Path]]] = {}
+    # {basename: [(dir_name, whole path in the game), ...]}
+    all_matches: dict[str, list[tuple[str, str]]] = {}
 
     for d in sorted(game_dir.iterdir()):
         if not d.is_dir() or not d.name.isdigit() or len(d.name) != 4:
@@ -1030,18 +1098,17 @@ def _resolve_files_to_directories(
                 "CB resolve: skipping %s (CDUMM overlay dir)", d.name)
             continue
         try:
-            entries = parse_pamt(str(pamt), paz_dir=str(d))
+            entries = parse_pamt(str(pamt), paz_dir=str(d), full_paths=True)
             for e in entries:
                 bname = e.path.rsplit("/", 1)[-1].lower()
                 if bname in by_basename:
-                    for inner_path, source in by_basename[bname]:
-                        all_matches.setdefault(bname, []).append(
-                            (d.name, inner_path, source))
+                    all_matches.setdefault(bname, []).append((d.name, e.path))
         except Exception:
             continue
         time.sleep(0)  # yield GIL between PAMT parses
 
-    # For each basename, pick the best directory. Vanilla game data
+    # For each file, pick the best directory: one that has the file at the
+    # very path the mod gives, else any that has its name. Vanilla game data
     # lives in 0000-0035; anything above that is a mod-installed dir
     # (standalone mods, texture overlays). When the same file resolves
     # in both a vanilla dir and a mod dir, prefer the vanilla one:
@@ -1055,19 +1122,20 @@ def _resolve_files_to_directories(
         vanilla_candidates = [
             c for c in candidates if int(c[0]) <= _MAX_VANILLA_DIR]
         pool = vanilla_candidates or candidates
-        pool.sort(key=lambda x: int(x[0]), reverse=True)
-        best_dir = pool[0][0]
-        if int(best_dir) > _MAX_VANILLA_DIR:
-            logger.warning(
-                "CB resolve: %s only matched mod-installed dir %s "
-                "(no vanilla 0000-0035 dir has it); resolving against "
-                "mod data", bname, best_dir)
-        for dir_name, inner_path, source in pool:
-            if dir_name == best_dir:
-                result.setdefault(dir_name, []).append((inner_path, source))
-                logger.info("CB resolved %s -> dir %s (candidates: %s)",
-                            inner_path, dir_name,
-                            sorted(set(c[0] for c in candidates)))
+        for inner_path, source in by_basename[bname]:
+            named = settle_path(inner_path, [c[1] for c in pool])
+            best_dir = max(
+                (c[0] for c in pool if named is None or c[1] == named),
+                key=int)
+            if int(best_dir) > _MAX_VANILLA_DIR:
+                logger.warning(
+                    "CB resolve: %s only matched mod-installed dir %s "
+                    "(no vanilla 0000-0035 dir has it); resolving against "
+                    "mod data", bname, best_dir)
+            result.setdefault(best_dir, []).append((inner_path, source))
+            logger.info("CB resolved %s -> dir %s (candidates: %s)",
+                        inner_path, best_dir,
+                        sorted(set(c[0] for c in candidates)))
         del by_basename[bname]
 
     unresolved: list[tuple[str, Path]] = []

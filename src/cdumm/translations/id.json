@@ -2177,5 +2177,7 @@
   "said.lang_por_br": "Portugis Brasil",
   "said.lang_zho_tw": "Tionghoa Tradisional",
   "said.lang_zho_cn": "Tionghoa Sederhana",
-  "said.lang_ara": "Arab"
+  "said.lang_ara": "Arab",
+  "said.same_name_import": "{file} tidak dipasang: game memiliki nama file itu di beberapa folder ({places}), dan mod tidak menyebutkan yang mana yang dimaksud.",
+  "said.same_name_apply": "'{mod}' dipasang tanpa {file}: game memiliki nama file itu di beberapa folder ({places}), dan mod tidak menyebutkan yang mana yang dimaksud. Jika mod sebenarnya menyebutkan foldernya, mod itu diimpor oleh versi CDUMM lama: impor lagi."
 }
