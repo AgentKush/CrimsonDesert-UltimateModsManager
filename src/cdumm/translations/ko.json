@@ -2177,5 +2177,7 @@
   "said.lang_por_br": "브라질 포르투갈어",
   "said.lang_zho_tw": "중국어 번체",
   "said.lang_zho_cn": "중국어 간체",
-  "said.lang_ara": "아랍어"
+  "said.lang_ara": "아랍어",
+  "said.same_name_import": "{file} 파일은 설치되지 않았습니다. 게임에는 같은 이름의 파일이 여러 폴더({places})에 있고, 모드는 어느 것인지 밝히지 않습니다.",
+  "said.same_name_apply": "'{mod}' 모드는 {file} 파일 없이 설치되었습니다. 게임에는 같은 이름의 파일이 여러 폴더({places})에 있고, 모드는 어느 것인지 밝히지 않습니다. 모드에 폴더가 적혀 있다면 이전 버전의 CDUMM으로 가져온 것이니 다시 가져오세요."
 }

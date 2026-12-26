@@ -2177,5 +2177,7 @@
   "said.lang_por_br": "Brezilya Portekizcesi",
   "said.lang_zho_tw": "Geleneksel Çince",
   "said.lang_zho_cn": "Basitleştirilmiş Çince",
-  "said.lang_ara": "Arapça"
+  "said.lang_ara": "Arapça",
+  "said.same_name_import": "{file} yüklenmedi: oyunda bu dosya adı birden fazla klasörde var ({places}) ve mod hangisini kastettiğini belirtmiyor.",
+  "said.same_name_apply": "'{mod}', {file} olmadan yüklendi: oyunda bu dosya adı birden fazla klasörde var ({places}) ve mod hangisini kastettiğini belirtmiyor. Mod klasörü belirtiyorsa onu eski bir CDUMM sürümü içe aktarmıştır: modu yeniden içe aktarın."
 }

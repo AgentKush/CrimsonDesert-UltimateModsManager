@@ -2177,5 +2177,7 @@
   "said.lang_por_br": "巴西葡萄牙文",
   "said.lang_zho_tw": "繁體中文",
   "said.lang_zho_cn": "簡體中文",
-  "said.lang_ara": "阿拉伯文"
+  "said.lang_ara": "阿拉伯文",
+  "said.same_name_import": "{file} 未安裝：遊戲的多個資料夾（{places}）中都有這個檔名，而該模組沒有說明指的是哪一個。",
+  "said.same_name_apply": "「{mod}」已安裝，但不包括 {file}：遊戲的多個資料夾（{places}）中都有這個檔名，而該模組沒有說明指的是哪一個。如果模組其實寫明了資料夾，則它是由舊版 CDUMM 匯入的：請重新匯入。"
 }

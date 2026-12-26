@@ -2177,5 +2177,7 @@
   "said.lang_por_br": "portugués de Brasil",
   "said.lang_zho_tw": "chino tradicional",
   "said.lang_zho_cn": "chino simplificado",
-  "said.lang_ara": "árabe"
+  "said.lang_ara": "árabe",
+  "said.same_name_import": "{file} no se instaló: el juego tiene ese nombre de archivo en varias carpetas ({places}) y el mod no dice a cuál se refiere.",
+  "said.same_name_apply": "'{mod}' se instaló sin {file}: el juego tiene ese nombre de archivo en varias carpetas ({places}) y el mod no dice a cuál se refiere. Si el mod sí indica la carpeta, lo importó una versión anterior de CDUMM: vuelve a importarlo."
 }

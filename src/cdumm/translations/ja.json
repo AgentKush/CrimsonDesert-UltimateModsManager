@@ -2177,5 +2177,7 @@
   "said.lang_por_br": "ポルトガル語 (ブラジル)",
   "said.lang_zho_tw": "繁体字中国語",
   "said.lang_zho_cn": "簡体字中国語",
-  "said.lang_ara": "アラビア語"
+  "said.lang_ara": "アラビア語",
+  "said.same_name_import": "{file} はインストールされませんでした。ゲームには同じ名前のファイルが複数のフォルダ（{places}）にあり、Mod はどれを指すのかを示していません。",
+  "said.same_name_apply": "'{mod}' は {file} を除いてインストールされました。ゲームには同じ名前のファイルが複数のフォルダ（{places}）にあり、Mod はどれを指すのかを示していません。Mod がフォルダを示している場合は、古いバージョンの CDUMM でインポートされています。もう一度インポートしてください。"
 }

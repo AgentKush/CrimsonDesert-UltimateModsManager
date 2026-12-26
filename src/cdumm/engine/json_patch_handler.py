@@ -2404,6 +2404,22 @@ def _derive_pamt_dir(paz_file: str | Path) -> str:
     return name
 
 
+def _settled_by_path(game_file: str, index: dict) -> PazEntry | None:
+    """The file ``game_file`` names when others have the same name: its
+    folders say which one (cdumm.archive.same_name). ``None`` when no other
+    file has the name, or when the folders don't tell."""
+    path = game_file.lower().replace("\\", "/")
+    name = path.rsplit("/", 1)[-1]
+    same = index.get("__basename_all:" + name)
+    if not isinstance(same, list) or len(same) < 2 or path == name:
+        return None
+    from cdumm.archive.same_name import settle_entry
+    chosen = index.get(path)
+    if not isinstance(chosen, PazEntry):
+        chosen = index[name]
+    return settle_entry(game_file, same, chosen)
+
+
 def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
     """Search all PAMT indices for a specific game file path.
 
@@ -2412,6 +2428,10 @@ def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
     """
     index = _get_pamt_index(game_dir)
     game_file_lower = game_file.lower().replace("\\", "/")
+
+    settled = _settled_by_path(game_file, index)
+    if settled is not None:
+        return settled
 
     # Exact match
     e = index.get(game_file_lower)
@@ -2450,6 +2470,11 @@ def _find_pamt_entries(game_file: str,
     """
     index = _get_pamt_index(game_dir)
     game_file_lower = game_file.lower().replace("\\", "/")
+    settled = _settled_by_path(game_file, index)
+    if settled is not None and settled.full_path:
+        # The mod names the file, so another one of that name isn't it,
+        # whatever its bytes are.
+        return [settled]
     seen: set[tuple] = set()
     out: list[PazEntry] = []
 
@@ -2911,6 +2936,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         metadata = {
             "pamt_dir": pamt_dir,
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "paz_index": entry.paz_index,
             "compression_type": entry.compression_type,
             "flags": entry.flags,
@@ -3069,6 +3095,7 @@ def import_json_fast(
         entry_paths.append({
             "game_file": game_file,
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "paz_file_path": paz_file_path,
             "pamt_dir": pamt_dir,
             "offset": entry.offset,
@@ -3646,6 +3673,7 @@ def process_json_patches_for_overlay(
         pamt_dir = _derive_pamt_dir(entry.paz_file)
         metadata = {
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "pamt_dir": pamt_dir,
             "compression_type": entry.compression_type,
         }
