@@ -1611,6 +1611,40 @@ def _tell_parts_lost(win, note: str | None) -> None:
             position=InfoBarPosition.TOP, parent=win)
 
 
+def _tell_table_note(win, result: dict) -> None:
+    """Say what Apply will do with the data table changes of the presets
+    ``import_multi_variant`` imported. Working that out takes seconds, so
+    it is done beside the window, and said when it is known."""
+    if result.get("info"):
+        _tell_parts_lost(win, localize(result["info"]))
+        return
+    merged = result.get("merged_json")
+    if not merged:
+        return
+    import threading
+    db_path, game_dir = win._db.db_path, win._game_dir
+
+    def work() -> None:
+        import sqlite3
+        from contextlib import closing
+        from types import SimpleNamespace
+
+        from cdumm.engine.variant_handler import table_note
+        try:
+            # a connection belongs to the thread that opened it
+            with closing(sqlite3.connect(str(db_path), timeout=5)) as con:
+                note = table_note(SimpleNamespace(connection=con),
+                                  int(result["mod_id"]), merged, game_dir)
+            if note:
+                win._dispatcher.call(
+                    lambda: _tell_parts_lost(win, localize(note)))
+        except Exception:   # the import is done; Apply says it again
+            logger.warning("table changes of %r not checked",
+                           result.get("mod_name"), exc_info=True)
+
+    threading.Thread(target=work, daemon=True, name="cdumm-note").start()
+
+
 def _remove_pending_tmp(win) -> None:
     """Delete the folder :func:`_write_toggle_pick` or
     :func:`_drop_with_pick` made for the last import, and nothing else.
@@ -5744,10 +5778,11 @@ class CdummWindow(FluentWindow):
                                 presets, path, game_dir, mods_dir, self._db,
                                 existing_mod_id=existing_mod_id,
                                 initial_selection=ticked_paths,
-                                free=dialog.allow_all)
+                                free=dialog.allow_all, note=False)
                             if result:
                                 _tell_parts_lost(self, _parts_lost(
                                     check_path, presets))
+                                _tell_table_note(self, result)
                                 _settle_parked_update(
                                     self, int(result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
@@ -5977,10 +6012,11 @@ class CdummWindow(FluentWindow):
                             prefixed_presets, source_for_name,
                             self._game_dir, mods_dir, self._db,
                             existing_mod_id=existing_mod_id,
-                            initial_selection=initial)
+                            initial_selection=initial, note=False)
                         if mv_result:
                             _tell_parts_lost(self, _parts_lost(
                                 scan_dir, archive_mutex))
+                            _tell_table_note(self, mv_result)
                             _settle_parked_update(
                                 self, int(mv_result["mod_id"]))
                             self._store_nexus_metadata_on_row(
@@ -6279,10 +6315,11 @@ class CdummWindow(FluentWindow):
                                 mutex_presets, source_for_name,
                                 self._game_dir, mods_dir, self._db,
                                 existing_mod_id=existing_mod_id,
-                                initial_selection=initial)
+                                initial_selection=initial, note=False)
                             if mv_result:
                                 _tell_parts_lost(self, _parts_lost(
                                     _current, mutex_presets))
+                                _tell_table_note(self, mv_result)
                                 _settle_parked_update(
                                     self, int(mv_result["mod_id"]))
                                 self._store_nexus_metadata_on_row(

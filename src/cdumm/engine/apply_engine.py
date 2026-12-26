@@ -575,7 +575,7 @@ def aggregate_json_mods_into_synthetic_patches(
         if not _p.exists():
             continue
         try:
-            _d = _json.loads(_p.read_text(encoding="utf-8"))
+            _d = _json.loads(_p.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError):
             continue
         if _d.get("format") != 3:
@@ -602,7 +602,7 @@ def aggregate_json_mods_into_synthetic_patches(
                 mod_id, json_source)
             continue
         try:
-            data = _json.loads(jp_path.read_text(encoding="utf-8"))
+            data = _json.loads(jp_path.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError) as e:
             logger.warning(
                 "aggregate: mod %d json parse failed (%s), skipping",
@@ -1230,7 +1230,7 @@ def collect_enabled_json_targets(db) -> set[str]:
         if not jp.exists():
             continue
         try:
-            data = _json.loads(jp.read_text(encoding="utf-8"))
+            data = _json.loads(jp.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError):
             continue
         for patch in data.get("patches", []):
@@ -2881,6 +2881,12 @@ class ApplyWorker(QObject):
             logger.debug("Fingerprint check failed, proceeding with full apply: %s", e)
 
         file_deltas = self._get_file_deltas()
+        for _note in _drop_covered_copies(self._db, file_deltas, tables=(
+                self._runtime_root is not None
+                or self._inplace_root is not None)):
+            logger.warning("%s", _note)
+            self._soft_warnings.append(_note)
+            self.warning.emit(_note)
         revert_files = self._get_files_to_revert(set(file_deltas.keys()))
         _phase(f"Loaded {len(file_deltas)} file deltas, {len(revert_files)} reverts")
 
@@ -3633,8 +3639,12 @@ class ApplyWorker(QObject):
                         and (_here or not mod_summary)):
                     mod_summary = _here
                     refused_ids = {r.get("mod_id") for r in f3_refused_206}
+                    # A byte-patch mod whose table changes were refused has
+                    # been named with the reason (_translate_byte_patch_mod).
+                    untold = [m for m in mod_summary if m.get("is_format3")
+                              or m.get("mod_id") not in refused_ids]
                     f3_206 = [
-                        m for m in mod_summary
+                        m for m in untold
                         if m.get("is_format3") and m.get("change_count", 0)
                         and (m.get("mod_id") in refused_ids
                              or any(_vanilla_table_is_206(t, resolver)
@@ -3646,15 +3656,17 @@ class ApplyWorker(QObject):
                         # (#458).
                         from cdumm.engine.format3_206 import game_label
                         msg = _build_206_format3_message(
-                            f3_206, mod_summary, f3_refused_206,
+                            f3_206, untold, f3_refused_206,
                             game_label(self._game_dir))
                         logger.warning("APPLY_206_FORMAT3: %s", msg)
-                    else:
-                        msg = _build_silent_apply_failure_message(
-                            mod_summary)
+                    elif untold:
+                        msg = _build_silent_apply_failure_message(untold)
                         logger.error("APPLY_SILENT_FAILURE: %s", msg)
-                    self._soft_warnings.append(msg)
-                    self.warning.emit(msg)
+                    else:
+                        msg = ""
+                    if msg:
+                        self._soft_warnings.append(msg)
+                        self.warning.emit(msg)
 
             def _stamp_partial_patch_priorities(
                 entries: list[tuple[bytes, dict]],
@@ -6843,6 +6855,98 @@ REVERT_BOTH_MESSAGE = (
     "had edited in place. The runtime plugin itself stays installed but "
     "does nothing without a manifest; Settings > Game > \"Remove runtime "
     "plugin\" removes it.")
+
+
+def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
+                         tables: bool) -> list[str]:
+    """Take a JSON byte patch's own ready-patched copies out of
+    ``file_deltas`` where they would stand in for changes that must not
+    be made. Its import keeps every file it patches both as the patch and
+    as a patched copy; the copy is there for a patch the Apply can't use
+    (``_get_file_deltas``), and it holds every change, whatever became of
+    them:
+
+    * a data table (``tables``: game 2.06+): the changes CDUMM can prove
+      reach the table as field edits (``bytepatch_translate``). The copy
+      would bring the refused ones back as raw bytes, which stops the
+      whole Apply;
+    * a file whose every change the player switched off.
+
+    A table's copy goes whether or not the mod's JSON file can still be
+    read: the card names one, the row holds the JSON's changes
+    (``json_patches``), or the import left its ``source.json`` beside the
+    copy. Returns what to tell the player: the mods whose JSON file
+    is gone or can't be read, and what of them is left out for it.
+    """
+    import json as _json
+
+    from cdumm.archive.table_ext import is_table_path, strip_table_ext
+    drop: set[str] = set()
+    notes: list[str] = []
+    for mod_id, name, source, off_raw in db.connection.execute(
+            "SELECT id, name, json_source, disabled_patches FROM mods "
+            "WHERE enabled = 1 ORDER BY id").fetchall():
+        rows = db.connection.execute(
+            "SELECT delta_path, entry_path, json_patches FROM mod_deltas "
+            "WHERE mod_id = ?", (mod_id,)).fetchall()
+        try:
+            doc = _json.loads(Path(source).read_text(encoding="utf-8-sig")) \
+                if source else None
+            patches = [p for p in doc.get("patches") or []
+                       if isinstance(p, dict) and p.get("game_file")]
+        except (OSError, ValueError, TypeError, AttributeError):
+            lost = set()
+            for dpath, epath, changes in rows:
+                if not epath:
+                    continue
+                if tables and is_table_path(epath) and (
+                        source or changes or (dpath and Path(
+                            dpath).with_name("source.json").is_file())):
+                    drop.add(dpath)
+                    lost.add(epath)
+                elif source and not (dpath and Path(dpath).is_file()):
+                    lost.add(epath)     # only the JSON file held it
+            if lost:
+                notes.append(
+                    f"The stored JSON file of '{name}' is missing or can't "
+                    f"be read, so its changes to {', '.join(sorted(lost))} "
+                    f"were left out. Import the mod again.")
+            elif source and not rows:
+                notes.append(
+                    f"The stored JSON file of '{name}' is missing or can't "
+                    f"be read, so none of its changes were made. Import the "
+                    f"mod again.")
+            continue
+        try:
+            off = set(_json.loads(off_raw) if off_raw else [])
+        except (ValueError, TypeError):
+            off = set()
+        stems: set[str] = set()
+        on: dict[str, bool] = {}
+        i = 0
+        for p in patches:
+            gf = str(p["game_file"]).lower()
+            n = len(p.get("changes") or [])
+            if is_table_path(gf):
+                stems.add(strip_table_ext(gf))
+            base = gf.rsplit("/", 1)[-1]
+            on[base] = on.get(base, False) or any(
+                k not in off for k in range(i, i + n))
+            i += n
+        for dpath, epath, _changes in rows:
+            if not epath:
+                continue
+            if (on.get(epath.lower().rsplit("/", 1)[-1]) is False
+                    or (tables and is_table_path(epath)
+                        and strip_table_ext(epath) in stems)):
+                drop.add(dpath)
+    for fp in list(file_deltas):
+        kept = [d for d in file_deltas[fp] if d["delta_path"] not in drop]
+        if kept:
+            file_deltas[fp] = kept
+        else:
+            del file_deltas[fp]
+    return notes
 
 
 class RevertWorker(QObject):
