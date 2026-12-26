@@ -2,7 +2,8 @@
 game 2.07.0x.
 
 Needs an install: set CDUMM_GAME_DIR to a game 2.07.0x folder (read only;
-a macOS copy may be given as the folder that holds ``packages``). The
+a macOS copy may be given as the folder that holds ``packages``). An
+install without the DLC runs what the base tables can show. The
 first tests prove what condition_tree_207 and the aliases say about the
 game's bytes; the others apply mod-shaped intents and read them back.
 """
@@ -39,6 +40,8 @@ THIEF = {
 #: marriage
 WITCH = 1000425
 SHOP = 1000396
+#: Quest_Faction_Graymane_LoveStory_Bari, DLC only too
+LOVE = 1000854
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +53,8 @@ def tables() -> dict[str, tuple[bytes, bytes]]:
     for pamt in (GAME / "0008" / "0.pamt",
                  GAME / "dlc" / "dlc_01" / "0008" / "0.pamt"):
         got: dict[str, dict] = {}
+        if "dlc_01" in pamt.parts and not pamt.is_file():
+            continue            # an install without the DLC
         for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent),
                             full_paths=True):
             fn = e.path.rsplit("/", 1)[-1].lower()
@@ -64,6 +69,8 @@ def tables() -> dict[str, tuple[bytes, bytes]]:
 
 def _lazy(tables, stem: str, *, dlc: bool = False):
     if dlc:
+        if f"{stem}.dlc_01" not in tables:
+            pytest.skip("needs an install with the DLC")
         lz, why = open_lazy_dlc(stem, "dlc_01", *tables[f"{stem}.dlc_01"],
                                 *tables[stem])
     else:
@@ -80,11 +87,15 @@ def _build(tables, stem: str, *mods: list[dict], **kw) -> E.TableResult:
     batch = [E.BatchIntent(m, f"mod{m}", i, it)
              for m, raw in enumerate(mods, start=1)
              for i, it in enumerate(_parse_intents_block(copy.deepcopy(raw)))]
-    dl = _lazy(tables, stem, dlc=True)
+    if f"{stem}.dlc_01" in tables:
+        dl = _lazy(tables, stem, dlc=True)
+        kw = {"dlc_keys": lambda: _keys(dl),
+              "dlc_copies": lambda: [("dlc_01", *tables[f"{stem}.dlc_01"])],
+              **kw}
+    elif any(it.intent.key in (WITCH, LOVE) for it in batch):
+        pytest.skip("needs an install with the DLC")
     return E.build_table_207(
-        f"{stem}.pabgb", *tables[stem], batch, game=G,
-        dlc_keys=lambda: _keys(dl),
-        dlc_copies=lambda: [("dlc_01", *tables[f"{stem}.dlc_01"])], **kw)
+        f"{stem}.pabgb", *tables[stem], batch, game=G, **kw)
 
 
 def _reopen(lz, body: bytes, header: bytes) -> C.Table:
@@ -93,11 +104,13 @@ def _reopen(lz, body: bytes, header: bytes) -> C.Table:
 
 
 def _results(tables, stem: str, res: E.TableResult):
-    """``(old, new)`` of the base table and of the DLC copy."""
+    """``(old, new)`` of the base table and of the DLC copy, if any."""
     out = []
     if res.new_body:
         lz = _lazy(tables, stem)
         out.append((lz.table, _reopen(lz, res.new_body, res.new_header)))
+    if f"{stem}.dlc_01" not in tables:
+        return out
     lz = _lazy(tables, stem, dlc=True)
     nb, nh, _t, _n, bad = E.replay_on(_lazy(tables, stem, dlc=True),
                                       copy.deepcopy(res.ops), G)
@@ -298,7 +311,7 @@ def test_masks_added_to_every_thief_interaction(tables):
     assert res.touched == set(THIEF)
     raw = CT.encode_tree(new)
     both = _results(tables, "interactioninfo", res)
-    assert len(both) == 2
+    assert len(both) == 1 + ("interactioninfo.dlc_01" in tables)
     for old, now in both:
         assert [r.key for r in old.records] == [r.key for r in now.records]
         for r in old.records:
@@ -368,7 +381,7 @@ def test_one_side_of_a_condition_in_base_and_dlc(tables):
 
 
 def test_a_quests_player_condition(tables):
-    key = 1000854        # Quest_Faction_Graymane_LoveStory_Bari, DLC only
+    key = LOVE
     path = "_factionStateData.m1.v.value.m0.value.m0"
     lz = _lazy(tables, "questinfo", dlc=True)
     new = {"case": "BinaryOpB",
