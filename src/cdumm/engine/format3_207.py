@@ -78,6 +78,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from cdumm.engine import condition_tree_207 as CT
 from cdumm.engine import format3_206 as F
 from cdumm.engine import format3_207_catalog as CAT
 from cdumm.engine import record_fields_207 as RF
@@ -175,6 +176,10 @@ class TableResult:
     #: copies only (``_Route``)
     routed: dict[tuple[int, int], tuple[int, str]] = field(
         default_factory=dict)
+    #: (mod name, place, entry, checks): the game's checks a mod's
+    #: condition no longer has (``_Run.left_out_checks``)
+    left_out: list[tuple[str, tuple, str, list[str]]] = \
+        field(default_factory=list)
     #: the op log per record key (routed intents marked ``"dlc"``)
     ops: dict[int, list[dict]] = field(default_factory=dict)
     #: (mod id, seq) -> (target stem, key): intents refused for naming a
@@ -200,6 +205,17 @@ class TableResult:
 #: touched or added and keeps in ``TableResult.audit_hits`` each value
 #: the reference check would refuse (there should be none).
 AUDIT = False
+
+
+@dataclass
+class _CondLog:
+    """A condition mods changed: where it is, the game's own nodes, and
+    each change still in it (mod id, mod name, part, nodes), in order."""
+    key: int
+    holder: C.Node
+    pos: int
+    vanilla: bytes
+    changes: list[tuple[int, str, tuple[str, ...], bytes]]
 
 
 class _Refuse(Exception):
@@ -547,6 +563,11 @@ class _Run:
         self._notes_mark = 0
         #: mod id -> name, of the mods whose intents ran
         self._mod_names: dict[int, str] = {}
+        #: (id of the holder, position) of a whole condition a mod
+        #: changed, all or part of it
+        self._trees: dict[tuple[int, int], _CondLog] = {}
+        #: the notes about conditions two mods change
+        self.cond_said: set[str] = set()
         #: (record key, field name folded) -> [((mod id, seq), value)] of
         #: the batch's top-level number sets, in order (``note_sets``)
         self._later: dict[tuple[int, str], list[tuple[tuple[int, int],
@@ -640,6 +661,11 @@ class _Run:
                 n._touch()
             elif kind == "view":
                 n[:] = old
+            elif kind == "tree":
+                if old is None:
+                    del self._trees[n]
+                else:
+                    self._trees[n] = old
             else:
                 n.children[:] = old
                 for c in old:
@@ -691,6 +717,9 @@ class _Run:
 
     def set_leaf(self, n: C.Node, v: Any) -> None:
         p = n.parent
+        if p is not None and p.kind == C.VARIANT and p.children[0] is n \
+                and n.value != 0 and v != n.value:
+            self._keep_condition(p)
         if p is not None and p.children and p.children[0] is n \
                 and p.kind in (C.OPT, C.VARIANT):
             self._log_kids(p)
@@ -1368,6 +1397,8 @@ class _Run:
             if not isinstance(v, list):
                 raise _Refuse(f"a list takes a JSON list, not {v!r}")
             self._set_list(key, node, v, shape + "[]")
+        elif CT.is_node(node):
+            self._set_tree(key, node, v, r.parts if r is not None else ())
         elif k == C.VARIANT:
             if r is not None and r.transform == "disc_tag":
                 self.set_leaf(node.children[0],
@@ -1509,6 +1540,181 @@ class _Run:
                       f"{v!r} looks like an older game version's condition "
                       f"key, and {self.game}'s rows carry the condition "
                       f"itself")
+
+    def _placed(self, node: C.Node) -> bool:
+        """Whether ``node`` is in the field whose conditions a mod names
+        by their place only (``CT.PLACED``), and the game's own: not in
+        an element a mod added."""
+        top = CT.PLACED.get(self.lazy.cls)
+        if top is None:
+            return False
+        n = node
+        while n.parent is not None:
+            up = n.parent
+            if up.kind == C.LIST and id(n) in self._state(up).added_by:
+                return False
+            if up.parent is None:
+                return self.lazy.field_names()[
+                    next(i for i, c in enumerate(up.children) if c is n)
+                ] == top
+            n = up
+        return False
+
+    def _keep_condition(self, var: C.Node) -> None:
+        """Refuse to take away a condition the game has when the mod
+        gives only its place: a mod made for another game version would
+        remove a different one."""
+        if var.parent is not None and N._bare(var.parent.desc) \
+                == "cond.logic" and self._placed(var):
+            raise _Refuse(
+                f"the mod removes the condition here without saying which "
+                f"one it means, and {self.game} has one at this place that "
+                f"may not be the one the mod was made for. Its checks can "
+                f"be changed with '.tree'")
+
+    def _keep_entries(self, lst: C.Node, shape: str) -> None:
+        """``_keep_condition`` for the entries of a list of conditions."""
+        top = CT.PLACED.get(self.lazy.cls)
+        if lst.children and shape == f"{self.lazy.cls}.{top}[]":
+            raise _Refuse(
+                f"this would remove entries of the game's list of "
+                f"conditions, and the mod doesn't say which conditions it "
+                f"means; the list of {self.game} may not be the one the mod "
+                f"was made for")
+
+    @staticmethod
+    def _cond_view(root: C.Node, vanilla: bytes, changes: Iterable[tuple]
+                   ) -> C.Node:
+        """The game's condition with only ``changes`` (of a ``_CondLog``)
+        made, apart from the record's tree."""
+        out = C._coerce(root.desc, root.plan, vanilla)
+        for _mid, _name, parts, raw in changes:
+            old = CT.part_of(out, parts)
+            new = C._coerce(old.desc, old.plan, raw)
+            up = old.parent
+            if not parts:
+                out = new
+                continue
+            new.parent = up
+            up.children[next(j for j, c in enumerate(up.children)
+                             if c is old)] = new
+            up._touch()
+        return out
+
+    def _set_tree(self, key: int, node: C.Node, v: Any,
+                  parts: tuple[str, ...]) -> None:
+        """Put the condition nodes a mod's tree ``v`` stands for at
+        ``parts`` of the condition ``node``. The mod names the place by a
+        list position and gives no old value, so the new nodes must hold
+        at least one of the checks (with its values) the game has there;
+        ones that share none were made for another place, and nothing is
+        written.
+
+        Each mod changes the game's condition, not another mod's: when an
+        earlier mod changed the same part (or one around or inside it),
+        that mod's changes to this condition are taken out first. Changes
+        to parts apart from each other are both kept."""
+        try:
+            raw = CT.encode_tree(v)
+        except CT.TreeRefused as exc:
+            raise _Refuse(str(exc)) from None
+        root, above = CT.root_of(node)
+        parts = above + parts
+        flags = CT.flags_of(root)
+        if flags != CT.FLAGS:
+            raise _Refuse(f"the game's condition there has the flags "
+                          f"{flags}, and only conditions with "
+                          f"{CT.FLAGS} are known to hold these checks")
+        holder = root.parent
+        pos = next(j for j, c in enumerate(holder.children) if c is root)
+        slot = (id(holder), pos)
+        log = self._trees.get(slot)
+        bi = self._bi
+        before = log.changes if log is not None else []
+
+        def meets(c: tuple) -> bool:
+            n = min(len(c[2]), len(parts))
+            return c[2][:n] == parts[:n]
+        others = {c[0]: c[1] for c in before if c[0] != bi.mod_id}
+        clash = {c[0] for c in before if c[0] in others and meets(c)}
+        kept = [c for c in before if c[0] not in clash]
+        game = root if log is None else self._cond_view(root, log.vanilla, ())
+        now = self._cond_view(root, log.vanilla, kept) if clash else root
+        try:
+            old = CT.part_of(now, parts)
+            new = C._coerce(old.desc, old.plan, raw)
+            # a part the mod's own earlier change made is held against
+            # the whole condition of the game
+            own = any(c[0] == bi.mod_id and meets(c) for c in kept)
+            if own:
+                has = CT.calls_of(self._cond_view(
+                    root, log.vanilla,
+                    [*kept, (bi.mod_id, bi.mod_name, parts, raw)]))
+                shared = CT.calls_of(game) & has
+            else:
+                shared = CT.calls_of(CT.part_of(game, parts)) \
+                    & CT.calls_of(new)
+        except CT.TreeRefused as exc:
+            raise _Refuse(str(exc)) from None
+        except C.CodecError as exc:
+            raise _Refuse(f"the game's layout has no such condition: {exc}"
+                          ) from None
+        if not shared:
+            raise _Refuse(
+                f"none of the checks in the mod's condition is in the "
+                f"condition {self.game} has at this place, so the mod was "
+                f"made for another game version or another entry, and "
+                f"writing it would replace a different condition")
+        vanilla = log.vanilla if log is not None else root.encode()
+        if now is not root:
+            self._log_kids(holder)
+            now.parent = holder
+            holder.children[pos] = now
+        up = old.parent
+        if now is root:
+            self._log_kids(up)
+        new.parent = up
+        up.children[next(j for j, c in enumerate(up.children)
+                         if c is old)] = new
+        up._touch()
+        at = self.lazy.entry_name(key) or key
+        for mid, name in others.items():
+            if mid in clash:
+                note = (f"'{bi.mod_name}' overrides '{name}' on a condition "
+                        f"both change ({at}); the one from '{bi.mod_name}' "
+                        f"is used")
+            else:
+                note = (f"'{bi.mod_name}' and '{name}' change different "
+                        f"parts of one condition ({at}); both changes are "
+                        f"used")
+            self.cond_said.add(note)
+            self.notes.append(note)
+        self._undo.append(("tree", slot, log))
+        self._trees[slot] = _CondLog(
+            key, holder, pos, vanilla,
+            [*kept, (bi.mod_id, bi.mod_name, parts, raw)])
+
+    def left_out_checks(self) -> list[tuple[str, tuple, str, list[str]]]:
+        """``(mod name, place, entry, checks)`` for each mod whose change
+        takes checks out of a condition the game has."""
+        out = []
+        for log in self._trees.values():
+            root = log.holder.children[log.pos]
+            try:
+                place = (log.key, _path_of(root, self.T.tree(log.key)))
+            except (C.CodecError, StopIteration):
+                continue        # its entry was taken out afterwards
+            had = CT.calls_of(self._cond_view(root, log.vanilla, ()))
+            gone = had - CT.calls_of(root)
+            for mid, name in dict.fromkeys(c[:2] for c in log.changes):
+                alone = self._cond_view(root, log.vanilla, [
+                    c for c in log.changes if c[0] == mid])
+                mine = gone - CT.calls_of(alone)
+                if mine:
+                    out.append((name, place, str(
+                        self.lazy.entry_name(log.key) or log.key),
+                        [CT.name_call(c) for c in sorted(mine)]))
+        return out
 
     # -- elements -------------------------------------------------------
 
@@ -2189,6 +2395,8 @@ class _Run:
                 and not self._strict:
             self.hook.set_list(self, key, lst, items, shape)
             return
+        if key not in self.added:
+            self._keep_entries(lst, shape)
         st = self._state(lst)
         cur = list(lst.children)
         # (a record given whole has no elements of the game's to build on)
@@ -3000,6 +3208,7 @@ class _Run:
         elif op in ("list_remove", "list_set"):
             hits = self._select(key, lst, shape, it, view)
             if op == "list_remove":
+                self._keep_entries(lst, shape)
                 for e in hits:
                     if _pos_of(lst, e) is None:
                         self.notes.append(
@@ -3123,6 +3332,8 @@ class _Run:
             rr = self.resolve_member(key, elem, shape, name, create=False)
         except _Refuse:
             return False
+        if rr.parts:
+            return False            # a part of a condition isn't a value
         n = rr.node
         if rr.view is not None:
             raw = struct.pack(n.plan[1], n.value) if n.kind == C.INT \
@@ -4365,6 +4576,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
     run.sync_fill()
     totals = run.sync_totals()
     res.notes.extend(run.summaries(totals) + run.notes)
+    res.left_out = run.left_out_checks()
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
     res.added = set(run.added)
@@ -4586,6 +4798,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
             work = [bi for bi in work if bi.mod_id != last]
             continue
         res.refused = dropped + res.refused
+        res.notes += _left_out_notes(res.left_out)
         return res
     res = TableResult(stem)
     res.refused = dropped + [(bi, "the table couldn't be built")
@@ -4600,6 +4813,8 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
               *, item_keys: Callable[[], set[int] | None] | None = None,
               refused_out: list[tuple] | None = None,
               lost_out: list[tuple] | None = None,
+              checks_out: list[tuple] | None = None,
+              said_out: list[str] | None = None,
               failed: dict[str, dict[int, FailedAdd]] | None = None,
               live_in=None, live_any=None, layouts: str | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
@@ -4610,7 +4825,8 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     applied as the mod gave it (it has no base elements to find again).
     ``refused_out`` gets ``(mod id, seq, key, why)`` per refusal (mod id
     and seq None for a table rule of a record, key None too for the
-    table's own checks). ``failed``, ``live_in``, ``live_any`` and
+    table's own checks), ``checks_out`` the ``left_out_checks``,
+    ``said_out`` the notes about conditions two mods change. ``failed``, ``live_in``, ``live_any`` and
     ``layouts``: as for ``build_table_207``."""
     run = _Run(lazy, game, replay=True, item_keys=item_keys, failed=failed,
                live_in=live_in, live_any=live_any, layouts=layouts)
@@ -4658,6 +4874,10 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     if refusals or not run.touched:
         return lazy.table.body, lazy.table.header, set(run.touched), \
             run.notes, refusals
+    if checks_out is not None:
+        checks_out.extend(run.left_out_checks())
+    if said_out is not None:
+        said_out.extend(n for n in run.notes if n in run.cond_said)
     if lost_out is not None:
         # elements an op added that a later op's whole-list set removed
         for st in run.lists.values():
@@ -4732,6 +4952,33 @@ def _routes_in_the_way(ops: list[dict],
     return out
 
 
+def _left_out_notes(left_out: list[tuple[str, tuple, str, list[str]]]
+                    ) -> list[str]:
+    """One note per mod for the checks of the game its conditions leave
+    out: each check, on how many conditions, and where."""
+    per: dict[str, dict[str, list[str]]] = {}
+    conds: dict[str, int] = {}
+    for mod, _place, entry, checks in left_out:
+        conds[mod] = conds.get(mod, 0) + 1
+        for c in checks:
+            per.setdefault(mod, {}).setdefault(c, []).append(entry)
+    out = []
+    for mod, checks in per.items():
+        same: dict[tuple[str, ...], list[str]] = {}
+        for c, at in checks.items():
+            same.setdefault(tuple(at), []).append(c)
+        said = []
+        for at, cs in same.items():
+            more = f" and {len(at) - 3} more" if len(at) > 3 else ""
+            said.append(f"{', '.join(cs)} (in {', '.join(at[:3])}{more})")
+        out.append(
+            f"'{mod}': {conds[mod]} condition(s) it changes leave out checks "
+            f"the game makes there: {'; '.join(said)}. The mod may mean "
+            f"that; if it was made for an older game version, look for a "
+            f"newer one")
+    return out
+
+
 def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                   game: str, dlc_copies, item_keys, failed=None,
                   guard: dict | None = None
@@ -4779,8 +5026,15 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
             continue
         refused: list[tuple] = []
         lost: list[tuple] = []
+        checks: list[tuple] = []
+        said: list[str] = []
         replay_on(lz, res.ops, game, item_keys=items, refused_out=refused,
-                  lost_out=lost, failed=failed, **rg)
+                  lost_out=lost, checks_out=checks, said_out=said,
+                  failed=failed, **rg)
+        # what the base build didn't say already
+        res.notes += [n for n in said if n not in res.notes]
+        have = {c[:2] for c in res.left_out}
+        res.left_out += [c for c in checks if c[:2] not in have]
         names = {(o.get("mod_id"), o.get("seq")): o.get("mod_name")
                  for ops in res.ops.values() for o in ops}
         gone: dict[tuple, int] = {}

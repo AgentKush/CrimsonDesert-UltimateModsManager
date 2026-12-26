@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+from cdumm.engine import condition_tree_207 as CT
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.table_aliases_207 import aliases_for
 
@@ -94,6 +95,9 @@ class Resolved:
     #: the value a ``keep`` name may give when a mod builds the whole
     #: struct it is in (``fresh``), as a 1-tuple
     fresh: tuple = ()
+    #: the part of the condition ``node`` that is meant (``left``,
+    #: ``right``, ``child`` steps); empty for the whole
+    parts: tuple[str, ...] = ()
 
 
 _TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
@@ -532,6 +536,19 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
         if k == C.LIST:
             raise NameRefused(f"{display} is a list; give an element index "
                               f"before {c!r}")
+        if c in CT.PARTS and CT.is_node(node):
+            # a side of an && or ||, or what a ! turns round: found by
+            # the writer, in the condition as the mod sees it (another
+            # mod may have changed the one in the tree)
+            rest = comps[i:]
+            if not all(p in CT.PARTS for p in rest):
+                raise NameRefused(
+                    f"{display}: only {', '.join(CT.PARTS)} name a part "
+                    f"of a condition")
+            res.parts = tuple(rest)
+            shape += "".join(f".{p}" for p in rest)
+            display += "".join(f".{p}" for p in rest)
+            break
         pm = re.fullmatch(r"#(\d+)", c)
         try:
             nxt = node.child(int(pm.group(1)) if pm else c)
