@@ -243,6 +243,31 @@ def test_a_damaged_file_rules_nothing_out(live, spots, ship, damage):
     assert _run(live, _changes(body, spots)).counts() == {"R-UNHELD": N}
 
 
+def test_a_change_that_proves_its_place_stays_beside_unsettled_ones(
+        live, spots, ship, monkeypatch):
+    """While an older version could be the mod's, only a change that holds
+    its whole record is taken. A map that rules the version out lets the
+    others in too, and the whole record counts for that."""
+    from tests.test_byte_patch_whole_records import _bump, _pick, _value, _whole
+    monkeypatch.setattr(T, "_other_layouts", lambda *_a: [])
+    body = live.table.body
+    (key, _path, off), = _pick(live)
+    whole = _whole(live, key, off, _bump(_value(live, key, off)))
+    lo = whole["offset"]
+    hi = lo + len(whole["original"]) // 2
+    weak = _changes(body, [o for o in spots if not lo <= o < hi])
+    assert len(weak) >= N - 1
+    ship({"2.06": _edited(body, 0)})
+    res = _run(live, [*weak, whole])
+    assert res.counts() == {"R-UNHELD": len(weak)}
+    assert [e.key for e in res.emitted] == [key]
+    for differs in (weak[5]["offset"], lo):
+        ship({"2.06": _edited(body, differs)})
+        res = _run(live, [*weak, whole])
+        assert res.translated == len(weak) + 1, res.messages("g")
+        assert not res.refusals
+
+
 # ── the map ──────────────────────────────────────────────────────────
 
 def _older(rng: random.Random, cur: bytes) -> bytes:

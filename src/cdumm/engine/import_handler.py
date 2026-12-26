@@ -6578,6 +6578,10 @@ def _import_sibling_json_patches(
                 entr_result.get("mod_id"), have.old_file)
             db.connection.commit()
             _add_note(primary, mod_companions.replace_part(db, have))
+            note = _table_patch_note(
+                db, entr_result.get("mod_id"), jp_data, game_dir)
+            if note:
+                _add_note(primary, f"{cand.name}: {note}")
 
     if primary is None:
         return
@@ -6856,6 +6860,9 @@ def _import_folder_contents(
                     "(%d files changed)",
                     jp_data["_json_path"].name, jp_name,
                     len(result.changed_files))
+                if result.info:
+                    _add_note(primary_result,
+                              f"{jp_data['_json_path'].name}: {result.info}")
             # Sibling raw-file replacements: same shape as the
             # import_from_zip branch (lines 3001-3037). v3.2.15's
             # original fix only patched the zip path; folder-drops
@@ -9123,11 +9130,24 @@ def import_from_json_patch(
     return result
 
 
+def _table_patch_note(db: Database, mod_id: int | None, patch_data: dict,
+                      game_dir: Path) -> str:
+    """``byte_patch_note`` for a mod just imported; never fails it."""
+    from cdumm.engine.format3_apply import byte_patch_note
+    try:
+        return byte_patch_note(db, mod_id, patch_data, game_dir)
+    except Exception:
+        logger.warning("table changes of mod %s not checked at import",
+                       mod_id, exc_info=True)
+        return ""
+
+
 def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) -> None:
     """Store original JSON patch data in mod_deltas for three-way merge.
 
     Maps each game_file in the JSON to its mod_deltas row via PAMT lookup,
-    then stores the changes array as json_patches.
+    then stores the changes array as json_patches. Also adds to ``result``
+    what Apply will do with its data table changes.
     """
     import json
     from cdumm.engine.json_patch_handler import _find_pamt_entry
@@ -9138,14 +9158,16 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
 
     # Find mod_id from the first delta
     first_delta = result.changed_files[0].get("delta_path")
-    if not first_delta:
-        return
     row = db.connection.execute(
         "SELECT mod_id FROM mod_deltas WHERE delta_path = ? LIMIT 1",
-        (first_delta,)).fetchone()
+        (first_delta,)).fetchone() if first_delta else None
+    # a bare .json file's rows have no delta: the result names the mod
+    mod_id = row[0] if row else result.mod_id
+    if mod_id is None:
+        return
+    _add_note(result, _table_patch_note(db, mod_id, patch_data, game_dir))
     if not row:
         return
-    mod_id = row[0]
 
     from cdumm.storage.config import Config as _Config
     vanilla_dir = (
