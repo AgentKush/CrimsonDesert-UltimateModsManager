@@ -41,6 +41,44 @@ optionally numeric `key`).
 
 `op` may be omitted — `set` is implied.
 
+### Conditions
+
+A condition's checks are set as a tree, at
+`cond_data_list[n].cond_a.tree` or `.cond_b.tree` in `interactioninfo` and at
+`faction_state_data.player_condition_info.tree` in `questinfo`. `.left`,
+`.right` and `.child` after it name one part of the tree.
+
+```json
+{ "entry": "Gimmick_PickUp_Thief", "key": 1000034,
+  "field": "cond_data_list[3].cond_a.tree",
+  "new": { "case": "BinaryOpA",
+    "left": { "case": "ConditionData", "data": {
+      "base": { "tag": 11 },
+      "option_block": { "option_present": 0, "option_data": null },
+      "variant": { "type": "ConditionData_CheckEquipItem",
+                   "body": { "f0": 1000806, "f1": 65535 } } } },
+    "right": { "case": "ConditionData", "data": { "...": "..." } } } }
+```
+
+- `BinaryOpA` is "or", `BinaryOpB` is "and", `UnaryOp` (with a `child`) is
+  "not".
+- The checks CDUMM can write are `CheckEquipItem` (11), `CheckTribe` (14),
+  `CheckKnowledge` (36), `CompleteQuest` (70), `CompleteMission` (72),
+  `CheckMaritalState` (486) and `IsMarriageable` (487). Any other is refused.
+- The new tree must keep at least one check the game has at that place, with
+  the same values. If it keeps none, the mod was made for another entry or
+  another game version, and the change is refused.
+- Each mod changes the game's own condition. When two mods change the same
+  part of one, or one changes the whole and the other a part, the mod with
+  the higher priority is used and the other's changes to that condition are
+  left out; Apply says so. Changes to separate parts (`.left` and `.right`)
+  are both used.
+- Checks of the game that the new condition no longer has are listed in a
+  note after Apply.
+- In these places a condition can't be removed (`cond_a` set to null or 0),
+  and entries of the game's `cond_data_list` can't be removed or replaced as
+  a whole: the mod doesn't say which condition it means.
+
 ---
 
 ## `match` — batch edit
