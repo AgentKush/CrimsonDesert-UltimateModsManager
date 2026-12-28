@@ -32,14 +32,17 @@ import re
 import struct
 import threading
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.table_lazy_206 import LazyTable, open_lazy, open_lazy_dlc
+from cdumm.engine.table_values import reader
 from cdumm.i18n import current_language, tr
 
 logger = logging.getLogger(__name__)
@@ -69,6 +72,30 @@ class BadValue(MakerError):
 
 class LoadCancelled(Exception):
     """``load_catalog`` was told to stop."""
+
+
+#: who is asked on this thread whether to go on reading
+_asked = threading.local()
+
+
+@contextmanager
+def stoppable(cancelled: Callable[[], bool]) -> Iterator[None]:
+    """Until the end of the block :func:`go_on` stops this thread once
+    ``cancelled`` says so."""
+    before = getattr(_asked, "cancelled", None)
+    _asked.cancelled = cancelled
+    try:
+        yield
+    finally:
+        _asked.cancelled = before
+
+
+def go_on() -> None:
+    """Raise :class:`LoadCancelled` when the reading on this thread is to
+    stop. Long loops over the game's files ask it now and then."""
+    cancelled = getattr(_asked, "cancelled", None)
+    if cancelled is not None and cancelled():
+        raise LoadCancelled
 
 
 # ── the model ──────────────────────────────────────────────────────────
@@ -186,6 +213,11 @@ class Section:
     cards: tuple[Card, ...]
     #: the side of a shop its cards are on
     side: str = ""
+    #: Lines under the title, and a button beside it and whether it is on: for
+    #: what the save editor shows under an item's own section.
+    notes: tuple[str, ...] = ()
+    button: str = ""
+    button_on: bool = True
 
 
 @dataclass(frozen=True)
@@ -255,6 +287,8 @@ class Entry:
     search: str = field(repr=False, default="")
     #: it only comes with the DLC
     dlc: bool = False
+    #: a word its row is marked with
+    tag: str = ""
 
 
 # ── typed text ─────────────────────────────────────────────────────────
@@ -431,6 +465,10 @@ THINGS: dict[int, _Thing] = {
 _NAME_LOWS = {t.strings: {u.low for u in THINGS.values()
                           if u.strings == t.strings}
               for t in THINGS.values() if t.strings}
+#: The string tables kept whole, and the low halves of the numbers of an item
+#: group's name and an equip type's in theirs. The high half is the key.
+_WHOLE = {"item.paloc", "itemgroup.paloc", "equiptype.paloc"}
+_GROUP_LOW, _EQUIP_LOW = 128, 736
 #: Fields of the thing tables that lead to a picture: an item, or the
 #: number of a picture's name.
 _THING_PICTURES = {"gimmickinfo": "_convertItemInfo",
@@ -543,10 +581,21 @@ def table_rows(kind: str, lz: LazyTable, table: C.Table, key: int
     """The rows of record ``key`` of ``table``, a table with ``lz``'s
     fields (``lz.table`` itself, or one built from it)."""
     idx = lz.field_names().index(LIST_FIELD[kind])
-    node = table.vanilla_field(table.record(key), idx)
-    if node is None:
+    (rows,) = reader(table, [idx])(table.record(key))
+    if rows is None:
         raise MakerError(tr("maker.list_unreadable"))
-    return read_rows(kind, C.to_py(node))
+    return read_rows(kind, rows)
+
+
+def changed_records(table: C.Table, base: C.Table) -> set[int]:
+    """The keys of the records of ``table`` that ``base`` doesn't hold just
+    like that, wherever they stand in it."""
+    def data(t: C.Table) -> dict[int, bytes]:
+        skip = t.frame.key_size + C.ORDINAL_SIZE
+        return {r.key: t.body[r.span[0] + skip:sum(r.span)]
+                for r in t.records}
+    was = data(base)
+    return {k for k, b in data(table).items() if was.get(k) != b}
 
 
 #: A shop's sides in the order they are shown, with the key of the title.
@@ -616,6 +665,20 @@ def _whole_numbers(held: Counter) -> bool:
         n for b, n in seen.items() if _value_looks_float(b))) == "int"
 
 
+@dataclass(frozen=True)
+class ItemGroup:
+    """A group of items, as the game's bag uses it."""
+
+    #: the game's name for it, or ""
+    name: str
+    #: its place among the others
+    order: int
+    #: that the bag can fold its things into one slot
+    folds: bool
+    #: 0 when they are shown in a cage, 1 in a net, 2 in neither
+    cage: int
+
+
 class Catalog:
     """The loaded data. Every method may be called from any thread."""
 
@@ -624,8 +687,14 @@ class Catalog:
                  roots: list[Path], notes: Iterable[str] = (), *,
                  dlc: dict[str, list[tuple[LazyTable, bytes]]] | None = None,
                  things: dict[str, dict[int, str]] | None = None,
-                 texts: dict[str, dict[int, str]] | None = None):
+                 texts: dict[str, dict[int, str]] | None = None,
+                 languages: Iterable[str] = (), asked: Iterable[str] = ()):
         self.game_dir = Path(game_dir)
+        #: the language groups for more of the game's text, the one the names
+        #: are in first, and what :func:`name_groups` said when it was loaded
+        self.languages, self.asked = tuple(languages), tuple(asked)
+        #: CDUMM's language, which its own words among the names are in
+        self.spoken = current_language()
         self.tables = tables
         self.headers = headers
         #: table -> its DLC copies, for what is listed; a table whose copy
@@ -918,6 +987,23 @@ class Catalog:
                            in_base=self.in_base(ITEMS, e.key),
                            in_dlc=self.in_dlc(ITEMS, e.key))
 
+    def item_fields(self, key: int, names: Iterable[str], *,
+                    dlc: bool = False) -> dict[str, Any] | None:
+        """The original value of these iteminfo fields of item ``key``,
+        None when the base game has no such item; with ``dlc``, as they are
+        when the DLC is there."""
+        lz = self._shown(ITEMS, key) if dlc else self.tables["iteminfo"]
+        if not lz.table.has(key):
+            return None
+        order = lz.field_names()
+        names = list(names)
+        with self._lock:
+            got = lz.table.vanilla_fields(
+                lz.table.record(key), [order.index(n) for n in names])
+        if None in got:
+            raise MakerError(tr("maker.item_unreadable"))
+        return dict(zip(names, map(C.to_py, got), strict=True))
+
     def item_values(self, table: C.Table, key: int) -> dict[str, int]:
         """The stored value of every setting of item ``key`` in ``table``
         (iteminfo, or one built from it), by setting name."""
@@ -1008,6 +1094,123 @@ class Catalog:
                 if held is not None:
                     held[body[at:at + n]] += 1
                 at += n
+        return out
+
+    # -- for the save editor ----------------------------------------------
+
+    def is_named(self, key: int) -> bool:
+        """Whether the game's text has a name for item ``key``."""
+        return key in self._names
+
+    def item_text(self, number: int) -> str:
+        """The game's text about items with this number, or ""."""
+        return self._texts.get("item.paloc", {}).get(number, "")
+
+    def _said(self, table: str, key: int, low: int) -> str:
+        return " ".join(self._texts.get(table, {}).get(
+            key << 32 | low, "").split())
+
+    def item_groups(self) -> dict[int, ItemGroup]:
+        """The groups of items, with those only the DLC has; empty when they
+        can't be read. It reads them each time (a fifth of a second): call
+        it from a worker."""
+        fields = ("_orderIndex", "_isAlwaysFoldItemGroup", "_itemCageType")
+        out: dict[int, ItemGroup] = {}
+        for from_dlc in (False, True):
+            try:
+                table = _peek_table(self.game_dir, "itemgroupinfo",
+                                    self._roots, from_dlc)
+                if table is None:
+                    continue
+                order = [n for n, _d in table.fields]
+                at = [order.index(f) for f in fields]
+                for rec in table.records:
+                    if rec.key in out:
+                        continue
+                    got = table.vanilla_fields(rec, at)
+                    if None not in got:
+                        place, folds, cage = map(C.to_py, got)
+                        out[rec.key] = ItemGroup(
+                            self._said("itemgroup.paloc", rec.key,
+                                       _GROUP_LOW), place, bool(folds), cage)
+            except Exception as e:  # noqa: BLE001 - the caller goes without
+                logger.info("mod maker: item groups not read: %s: %s",
+                            type(e).__name__, e)
+        return out
+
+    def equip_type_name(self, key: int) -> str:
+        """The game's word for a kind of gear, or ""."""
+        return self._said("equiptype.paloc", key, _EQUIP_LOW)
+
+    def item_sources(self, *, dlc: bool = False) -> dict[int, set[str]]:
+        """item -> the base game's shops that sell it and the drop lists
+        that hold it, by their internal names (about a second); with
+        ``dlc``, those of the DLC's copies that aren't the same there."""
+        out: dict[int, set[str]] = {}
+        for kind in (SHOPS, LOOT):
+            base = self.tables[STEMS[kind]]
+            changed = {k for lz, _h in self.copies(kind) if dlc
+                       for k in changed_records(lz.table, base.table)}
+            for e in self.entries(kind):
+                if not (e.key in changed if dlc else not e.dlc):
+                    continue
+                go_on()
+                lz = self._shown(kind, e.key) if dlc else base
+                with self._lock:
+                    rows = table_rows(kind, lz, lz.table, e.key)
+                for r in rows:
+                    if r.tag == 0 and r.side != SELL:
+                        out.setdefault(r.raw_key, set()).add(e.internal)
+        return out
+
+    def record_names(self, stem: str, *, dlc: bool = False
+                     ) -> dict[int, str]:
+        """The internal name of every record of another base table (or, with
+        ``dlc``, of the DLC's copies of it), empty when it can't be read."""
+        from cdumm.semantic.table_frame import parse_header_206
+        if dlc:
+            from cdumm.engine.runtime_apply import dlc_copy_tables
+            try:
+                return {e.key: (e.name or b"").decode("utf-8", "replace")
+                        for _d, body, header in dlc_copy_tables(
+                            self.game_dir, stem)
+                        for e in parse_header_206(header, body).entries}
+            except Exception as e:  # noqa: BLE001 - the caller goes without
+                logger.info("mod maker: names of the DLC's %s not read: %s",
+                            stem, e)
+                return {}
+        listed: dict[Path, dict[str, Any]] = {}
+        for root in self._roots:
+            try:
+                got = _table_bytes(stem, root, self._roots[-1], listed)
+                frame = parse_header_206(got[1], got[0]) if got else None
+            except Exception as e:  # noqa: BLE001 - try the next root
+                logger.info("mod maker: names of %s not read: %s", stem, e)
+                continue
+            if frame is not None:
+                return {e.key: (e.name or b"").decode("utf-8", "replace")
+                        for e in frame.entries}
+        return {}
+
+    def other_fields(self, stem: str, key: int, names: Iterable[str]
+                     ) -> dict[str, Any] | None:
+        """These fields of a record of another base table, None when they
+        can't be read."""
+        try:
+            table = _peek_table(self.game_dir, stem, self._roots)
+        except Exception as e:  # noqa: BLE001 - the caller says so
+            logger.info("mod maker: %s not read: %s", stem, e)
+            return None
+        if table is None or not table.has(key):
+            return None
+        order = [n for n, _d in table.fields]
+        rec, out = table.record(key), {}
+        for name in names:
+            node = table.vanilla_field(rec, order.index(name)) \
+                if name in order else None
+            if node is None:
+                return None
+            out[name] = C.to_py(node)
         return out
 
     # -- DLC copies -----------------------------------------------------
@@ -1108,6 +1311,7 @@ class Catalog:
                 continue
             idx = [n for n, _d in table.fields].index("_buffer")
             for rec in table.records:
+                go_on()
                 node = table.vanilla_field(rec, idx)
                 if node is not None:
                     out[rec.key] = node.value.decode("utf-8", "replace")
@@ -1122,7 +1326,18 @@ def _pamt_entries(root: Path, group: str) -> list[Any]:
     pamt = Path(root) / group / "0.pamt"
     if not pamt.is_file():
         return []
-    return parse_pamt(str(pamt), paz_dir=str(pamt.parent), full_paths=True)
+    if group == TABLE_GROUP:            # asked for with every table
+        st = pamt.stat()
+        return list(_tables_listed(pamt, st.st_mtime_ns, st.st_size))
+    return parse_pamt(str(pamt), paz_dir=str(pamt.parent), full_paths=True,
+                      go_on=go_on)
+
+
+@lru_cache(maxsize=4)
+def _tables_listed(pamt: Path, _mtime: int, _size: int) -> tuple[Any, ...]:
+    from cdumm.archive.paz_parse import parse_pamt
+    return tuple(parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                            full_paths=True))
 
 
 _PICTURE_FOLDERS = re.compile(r"/icon/|/(?:knowledge|quest)image/")
@@ -1135,6 +1350,8 @@ def _icon_index(root: Path) -> dict[str, Any]:
             p = e.path.lower()
             if p.endswith(".dds") and _PICTURE_FOLDERS.search(p):
                 out.setdefault(p.rsplit("/", 1)[-1][:-4], e)
+    except LoadCancelled:
+        raise
     except Exception as e:  # noqa: BLE001 - no pictures from there
         logger.info("mod maker: %s/%s not read: %s", root, ICON_GROUP, e)
     return out
@@ -1214,15 +1431,18 @@ def _open_dlc(game: Path, stem: str, base: LazyTable, header: bytes
 
 
 def _peek_table(game: Path, stem: str, roots: list[Path],
-                from_dlc: bool = False) -> C.Table | None:
+                from_dlc: bool = False,
+                listed: dict[Path, dict[str, Any]] | None = None
+                ) -> C.Table | None:
     """A table (or its DLC copy) to look a few names and numbers up in:
     exactly the bytes a write policy pins, with that policy's layout, but
-    without walking every record first as opening it to write does."""
+    without walking every record first as opening it to write does.
+    ``listed`` keeps what is in the archives for the next one."""
     from cdumm.engine import format3_206 as F
     from cdumm.engine.runtime_apply import dlc_copy_tables
     from cdumm.semantic.build_layouts import builds
     pol, body, header = None, b"", b""
-    listed: dict[Path, dict[str, Any]] = {}
+    listed = {} if listed is None else listed
     for root in roots:
         got = _table_bytes(stem, root, roots[-1], listed)
         pol = F.policy_for(stem, *got) if got is not None else None
@@ -1290,6 +1510,24 @@ def name_groups(game: Path) -> list[str]:
         lang_to_group(detect_steam_language(game)), ENGLISH))))
 
 
+def text_groups(catalog: Catalog) -> list[str]:
+    """The installed language groups for more of the game's text, the one the
+    catalog's names are in first: what is shown together is in one
+    language, also after CDUMM's language was changed."""
+    groups = getattr(catalog, "languages", ()) \
+        or name_groups(catalog.game_dir)
+    return [g for g in groups
+            if any((r / g / "0.pamt").is_file() for r in catalog._roots)]
+
+
+def speaks_another(catalog: Catalog) -> bool:
+    """Whether the names would be looked for in other languages now."""
+    asked = getattr(catalog, "asked", ())
+    if asked and list(asked) != name_groups(catalog.game_dir):
+        return True
+    return getattr(catalog, "spoken", "") not in ("", current_language())
+
+
 def _read_names(roots: list[Path], group: str
                 ) -> dict[str, dict[int, str]]:
     """The names of items and of what else shops and lists hold in language
@@ -1303,7 +1541,7 @@ def _read_names(roots: list[Path], group: str
             for t in load_group(root, group):
                 name = t.name.lower()
                 lows = _NAME_LOWS.get(name)
-                if t.numeric and (lows or name == "item.paloc"):
+                if t.numeric and (lows or name in _WHOLE):
                     got = ((int(e.key), e.value) for e in t.pf.entries)
                     out[name] = {k: v for k, v in got
                                  if not lows or k & 0xFFFFFFFF in lows}
@@ -1360,8 +1598,12 @@ def load_catalog(game_dir: Path | str, *, cdmods: Path | None = None,
             notes = [tr("maker.dlc_unread_note")]
     step(55, tr("maker.reading_names"))
     groups = [language, ENGLISH] if language else name_groups(game)
-    texts = next(filter(None, (_read_names(roots, g) for g in groups)), {})
-    items = texts.pop("item.paloc", {})
+    asked, texts = groups, {}
+    for i, group in enumerate(asked):
+        if texts := _read_names(roots, group):
+            groups = asked[i:]
+            break
+    items = texts.get("item.paloc", {})
     names: dict[int, str] = {}
     if items:
         for lz in (tables["iteminfo"],
@@ -1382,7 +1624,8 @@ def load_catalog(game_dir: Path | str, *, cdmods: Path | None = None,
     things = _read_thing_names(game, roots, listed)
     step(80, tr("maker.sorting"))
     cat = Catalog(game, tables, headers, names, roots, notes, dlc=dlc,
-                  things=things, texts=texts)
+                  things=things, texts=texts, languages=groups,
+                  asked=() if language else asked)
     cat._simple_fields()
     step(100, "")
     return cat
